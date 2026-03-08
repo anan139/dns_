@@ -8,110 +8,71 @@
 #include <unistd.h>
 #include <arpa/inet.h>
 #endif
-
 #include <cstdlib>
 #include <iostream>
 #include <string>
 #include <map>
 #include <cstring>
-#define _CRT_SECURE_NO_WARNINGS
-
-struct DNS_HEADER {
-    unsigned short id;
-    unsigned char rd :1;
-    unsigned char tc :1;
-    unsigned char aa :1;
-    unsigned char opcode :4;
-    unsigned char qr :1;
-    unsigned char rcode :4;
-    unsigned char z :3;
-    unsigned char ra :1;
-    unsigned short qdcount;
-    unsigned short ancount;
-    unsigned short nscount;
-    unsigned short arcount;
-};
-
-struct QUESTION {
-    unsigned short qtype;
-    unsigned short qclass;
-};
+#include <cstdint>
+#include <utility>
 
 #pragma pack(push, 1)
+struct DNSHeader {
+    uint16_t id;
+    uint16_t flags;
+    uint16_t qdcount;
+    uint16_t ancount;
+    uint16_t nscount;
+    uint16_t arcount;
+};
+
+struct Question {
+    uint16_t qtype;
+    uint16_t qclass;
+};
+
 struct R_DATA {
-    unsigned short type;
-    unsigned short _class;
-    unsigned int ttl;
-    unsigned short data_len;
+    uint16_t type;
+    uint16_t _class;
+    uint32_t ttl;
+    uint16_t data_len;
 };
 #pragma pack(pop)
 
-struct RES_RECORD {
-    unsigned char* name;
-    struct R_DATA* resource;
-    unsigned char* rdata;
-};
-
-struct QUERY {
-    unsigned char* name;
-    struct QUESTION* ques;
-};
-
 std::map<std::string, std::string> dnsRecords = {
-    {"example.com.", "1.2.3.4"},  
-    {"test.com.", "5.6.7.8"},
-    {"localhost.", "127.0.0.1"}
+    {"example.com", "1.2.3.4"},
+    {"test.com", "5.6.7.8"},
+    {"localhost", "127.0.0.1"}
 };
 
-std::string DNSNameToString(unsigned char* reader, unsigned char* buffer, int* count) {
+std::pair<std::string, int> decodeDomainName(const unsigned char* buffer, int offset) {
     std::string name;
-    unsigned int p = 0, jumped = 0, offset;
-    *count = 1;
+    int initial_offset = offset;
+    bool jumped = false;
+    int len_consumed = 0;
 
-    while (*reader != 0) {
-        if (*reader >= 192) { 
-            offset = (*reader) * 256 + *(reader + 1) - 49152; 
-            reader = buffer + offset - 1;
-            jumped = 1;
+    while (buffer[offset] != 0) {
+        if ((buffer[offset] & 0xC0) == 0xC0) {
+            if (!jumped) {
+                len_consumed = (offset - initial_offset) + 2;
+                jumped = true;
+            }
+            offset = ((buffer[offset] & 0x3F) << 8) | buffer[offset + 1];
         } else {
-            name.push_back(*reader);
+            uint8_t len = buffer[offset];
+            offset++;
+            if (!name.empty()) {
+                name.append(".");
+            }
+            name.append(reinterpret_cast<const char*>(&buffer[offset]), len);
+            offset += len;
         }
-        reader++;
-
-        if (!jumped) (*count)++;
     }
 
-    if (jumped) (*count)++;
-
-    for (unsigned int i = 0; i < name.length(); i++) {
-        unsigned int len = name[i];
-        for (unsigned int j = 0; j < len; j++) {
-            name[i] = name[i + 1];
-            i++;
-        }
-        name[i] = '.';
+    if (!jumped) {
+        len_consumed = offset - initial_offset + 1;
     }
-    name.pop_back(); 
-
-    return name;
-}
-
-void StringToDNSName(const std::string& domain, unsigned char* dnsName) {
-    std::string tmp = domain;
-    if (tmp.back() != '.') tmp += '.';
-
-    size_t pos = 0;
-    size_t dotPos;
-    int i = 0;
-
-    while ((dotPos = tmp.find('.', pos)) != std::string::npos) {
-        size_t len = dotPos - pos;
-        dnsName[i++] = (unsigned char)len;
-        memcpy(dnsName + i, tmp.c_str() + pos, len);
-        i += len;
-        pos = dotPos + 1;
-    }
-    dnsName[i] = 0; 
+    return {name, len_consumed};
 }
 
 int main() {
@@ -120,41 +81,41 @@ int main() {
 
     setbuf(stdout, NULL);
 
-    #ifdef _WIN32
-        WSADATA wsaData;
-        if (WSAStartup(MAKEWORD(2,2), &wsaData) != 0) {
-            std::cerr << "WSAStartup failed" << std::endl;
-            return 1;
-        }
-    #endif
+#ifdef _WIN32
+    WSADATA wsaData;
+    if (WSAStartup(MAKEWORD(2,2), &wsaData) != 0) {
+        std::cerr << "WSAStartup failed" << std::endl;
+        return 1;
+    }
+#endif
 
     int udpSocket;
     struct sockaddr_in clientAddress;
 
-    #ifdef _WIN32
-        udpSocket = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-    #else
-        udpSocket = socket(AF_INET, SOCK_DGRAM, 0);
-    #endif
+#ifdef _WIN32
+    udpSocket = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+#else
+    udpSocket = socket(AF_INET, SOCK_DGRAM, 0);
+#endif
 
     if (udpSocket == -1
-        #ifdef _WIN32
-            || udpSocket == INVALID_SOCKET
-        #endif
+#ifdef _WIN32
+        || udpSocket == INVALID_SOCKET
+#endif
     ) {
         std::cerr << "Socket creation failed" << std::endl;
-        #ifdef _WIN32
-            WSACleanup();
-        #endif
+#ifdef _WIN32
+        WSACleanup();
+#endif
         return 1;
     }
 
     int reuse = 1;
-    #ifdef _WIN32
-        setsockopt(udpSocket, SOL_SOCKET, SO_REUSEADDR, (const char*)&reuse, sizeof(reuse));
-    #else
-        setsockopt(udpSocket, SOL_SOCKET, SO_REUSEPORT, &reuse, sizeof(reuse));
-    #endif
+#ifdef _WIN32
+    setsockopt(udpSocket, SOL_SOCKET, SO_REUSEADDR, (const char*)&reuse, sizeof(reuse));
+#else
+    setsockopt(udpSocket, SOL_SOCKET, SO_REUSEPORT, &reuse, sizeof(reuse));
+#endif
 
     sockaddr_in serv_addr = { 0 };
     serv_addr.sin_family = AF_INET;
@@ -162,19 +123,19 @@ int main() {
     serv_addr.sin_addr.s_addr = htonl(INADDR_ANY);
 
     if (
-        #ifdef _WIN32
-            bind(udpSocket, (SOCKADDR*)&serv_addr, sizeof(serv_addr)) == SOCKET_ERROR
-        #else
-            bind(udpSocket, reinterpret_cast<struct sockaddr*>(&serv_addr), sizeof(serv_addr)) != 0
-        #endif
+#ifdef _WIN32
+        bind(udpSocket, (SOCKADDR*)&serv_addr, sizeof(serv_addr)) == SOCKET_ERROR
+#else
+        bind(udpSocket, reinterpret_cast<struct sockaddr*>(&serv_addr), sizeof(serv_addr)) != 0
+#endif
     ) {
         std::cerr << "Bind failed" << std::endl;
-        #ifdef _WIN32
-            closesocket(udpSocket);
-            WSACleanup();
-        #else
-            close(udpSocket);
-        #endif
+#ifdef _WIN32
+        closesocket(udpSocket);
+        WSACleanup();
+#else
+        close(udpSocket);
+#endif
         return 1;
     }
 
@@ -184,140 +145,142 @@ int main() {
         char buffer[512];
         socklen_t clientAddrLen = sizeof(clientAddress);
 
-        #ifdef _WIN32
-            int bytesRead = recvfrom(udpSocket, buffer, sizeof(buffer), 0, 
-                                   (SOCKADDR*)&clientAddress, &clientAddrLen);
-        #else
-            int bytesRead = recvfrom(udpSocket, buffer, sizeof(buffer), 0, 
-                                   reinterpret_cast<struct sockaddr*>(&clientAddress), &clientAddrLen);
-        #endif
+#ifdef _WIN32
+        int bytesRead = recvfrom(udpSocket, buffer, sizeof(buffer), 0,
+                               (SOCKADDR*)&clientAddress, &clientAddrLen);
+#else
+        int bytesRead = recvfrom(udpSocket, buffer, sizeof(buffer), 0,
+                               reinterpret_cast<struct sockaddr*>(&clientAddress), &clientAddrLen);
+#endif
 
         if (bytesRead <= 0) {
             perror("Error receiving data");
             continue;
         }
 
-        DNS_HEADER* dnsHeader = (DNS_HEADER*)buffer;
+        DNSHeader dnsHeader;
+        memcpy(&dnsHeader, buffer, sizeof(DNSHeader));
 
-        if (dnsHeader->qr) {
+        if ((ntohs(dnsHeader.flags) & 0x8000) >> 15) {
             std::cerr << "Received DNS response instead of query" << std::endl;
             continue;
         }
 
-        if (ntohs(dnsHeader->qdcount) != 1) {
-            std::cerr << "Received query with " << ntohs(dnsHeader->qdcount) << " questions" << std::endl;
+        if (ntohs(dnsHeader.qdcount) != 1) {
+            std::cerr << "Received query with " << ntohs(dnsHeader.qdcount) << " questions" << std::endl;
             continue;
         }
 
-        unsigned char* qname = (unsigned char*)&buffer[sizeof(DNS_HEADER)];
-        int qnameLen;
+        auto [domain, qnameLen] = decodeDomainName((unsigned char*)buffer, sizeof(DNSHeader));
 
-        std::string domain = DNSNameToString(qname, (unsigned char*)buffer, &qnameLen);
+        Question qinfo;
+        int qinfo_offset = sizeof(DNSHeader) + qnameLen;
+        memcpy(&qinfo, &buffer[qinfo_offset], sizeof(Question));
 
-        QUESTION* qinfo = (QUESTION*)&buffer[sizeof(DNS_HEADER) + qnameLen];
+        uint16_t qtype = ntohs(qinfo.qtype);
 
-        if (ntohs(qinfo->qtype) != 1 && ntohs(qinfo->qtype) != 28) { 
-            std::cerr << "Received query for unsupported record type: " << ntohs(qinfo->qtype) << std::endl;
+        if (qtype != 1 && qtype != 28) { // A and AAAA
+            std::cerr << "Received query for unsupported record type: " << qtype << std::endl;
+
             unsigned char response[512] = {0};
-            DNS_HEADER* dnsHeaderResponse = (DNS_HEADER*)response;
-            memcpy(response, buffer, sizeof(DNS_HEADER) + qnameLen + sizeof(QUESTION));
-            dnsHeaderResponse->id = dnsHeader->id;
-            dnsHeaderResponse->qr = 1;
-            dnsHeaderResponse->opcode = 0;
-            dnsHeaderResponse->aa = 1;
-            dnsHeaderResponse->tc = 0;
-            dnsHeaderResponse->rd = 0;
-            dnsHeaderResponse->ra = 0;
-            dnsHeaderResponse->z = 0;
-            dnsHeaderResponse->rcode = 4;
-            dnsHeaderResponse->qdcount = htons(1);
-            dnsHeaderResponse->ancount = htons(0);
-            dnsHeaderResponse->nscount = 0;
-            dnsHeaderResponse->arcount = 0;
-            int responseLen = sizeof(DNS_HEADER) + qnameLen + sizeof(QUESTION);
-            #ifdef _WIN32
-                sendto(udpSocket, (const char*)response, responseLen, 0, (SOCKADDR*)&clientAddress, clientAddrLen);
-            #else
-                sendto(udpSocket, response, responseLen, 0, reinterpret_cast<struct sockaddr*>(&clientAddress), clientAddrLen);
-            #endif
+            DNSHeader responseHeader;
+            responseHeader.id = dnsHeader.id;
+
+            uint16_t flags = 0;
+            flags |= (1 << 15); // QR
+            flags |= (1 << 10); // AA
+
+            responseHeader.flags = htons(flags);
+            responseHeader.qdcount = htons(1);
+            responseHeader.ancount = htons(0);
+            responseHeader.nscount = htons(0);
+            responseHeader.arcount = htons(0);
+
+            int question_len = qnameLen + sizeof(Question);
+            memcpy(response, &responseHeader, sizeof(DNSHeader));
+            memcpy(response + sizeof(DNSHeader), buffer + sizeof(DNSHeader), question_len);
+
+            int responseLen = sizeof(DNSHeader) + question_len;
+#ifdef _WIN32
+            sendto(udpSocket, (const char*)response, responseLen, 0, (SOCKADDR*)&clientAddress, clientAddrLen);
+#else
+            sendto(udpSocket, response, responseLen, 0, reinterpret_cast<struct sockaddr*>(&clientAddress), clientAddrLen);
+#endif
             continue;
         }
 
-        std::cout << "Query for: " << domain << " (A record)" << std::endl;
+        std::cout << "Query for: " << domain << std::endl;
 
         unsigned char response[512] = {0};
-        DNS_HEADER* dnsHeaderResponse = (DNS_HEADER*)response;
+        DNSHeader responseHeader;
+        responseHeader.id = dnsHeader.id;
 
-        dnsHeaderResponse->id = dnsHeader->id;
-
-        dnsHeaderResponse->qr = 1;     
-        dnsHeaderResponse->opcode = 0; 
-        dnsHeaderResponse->aa = 1;     
-        dnsHeaderResponse->tc = 0;     
-        dnsHeaderResponse->rd = 0;     
-        dnsHeaderResponse->ra = 0;     
-        dnsHeaderResponse->z = 0;
-        dnsHeaderResponse->rcode = 0;  
-
-        dnsHeaderResponse->qdcount = htons(1); 
-        dnsHeaderResponse->ancount = htons(1); 
-
-        memcpy(response + sizeof(DNS_HEADER), buffer + sizeof(DNS_HEADER), qnameLen + sizeof(QUESTION));
-
-        unsigned char* answer = response + sizeof(DNS_HEADER) + qnameLen + sizeof(QUESTION);
+        uint16_t flags = 0;
+        flags |= (1 << 15); // QR
+        flags |= (1 << 10); // AA
 
         auto it = dnsRecords.find(domain);
         if (it == dnsRecords.end()) {
             std::cerr << "No record found for: " << domain << std::endl;
-            dnsHeaderResponse->rcode = 3; 
-            dnsHeaderResponse->ancount = htons(0); 
-
-            #ifdef _WIN32
-                sendto(udpSocket, (const char*)response, sizeof(DNS_HEADER) + qnameLen + sizeof(QUESTION), 0, 
-                      (SOCKADDR*)&clientAddress, clientAddrLen);
-            #else
-                sendto(udpSocket, response, sizeof(DNS_HEADER) + qnameLen + sizeof(QUESTION), 0, 
-                      reinterpret_cast<struct sockaddr*>(&clientAddress), clientAddrLen);
-            #endif
-            continue;
+            flags |= 3; // Name Error
+            responseHeader.ancount = htons(0);
+        } else {
+            responseHeader.ancount = htons(1);
         }
 
-        *answer = 0xC0;
-        *(answer + 1) = 0x0C; 
+        responseHeader.flags = htons(flags);
+        responseHeader.qdcount = htons(1);
+        responseHeader.nscount = htons(0);
+        responseHeader.arcount = htons(0);
 
-        R_DATA* resource = (R_DATA*)(answer + 2);
-        resource->type = htons(1);     
-        resource->_class = htons(1);   
-        resource->ttl = htonl(60);    
-        resource->data_len = htons(4); 
+        int question_len = qnameLen + sizeof(Question);
+        memcpy(response, &responseHeader, sizeof(DNSHeader));
+        memcpy(response + sizeof(DNSHeader), buffer + sizeof(DNSHeader), question_len);
 
-        unsigned char* rdata = answer + 2 + sizeof(R_DATA);
-        std::string ip = it->second;
-        struct in_addr addr;
-        inet_pton(AF_INET, ip.c_str(), &addr);
-        memcpy(rdata, &addr.s_addr, 4);
+        int responseLen = sizeof(DNSHeader) + question_len;
 
-        int responseLen = sizeof(DNS_HEADER) + qnameLen + sizeof(QUESTION) + 2 + sizeof(R_DATA) + 4;
+        if (ntohs(responseHeader.ancount) > 0) {
+            unsigned char* answer_ptr = response + responseLen;
 
-        #ifdef _WIN32
-            if (sendto(udpSocket, (const char*)response, responseLen, 0, 
-                      (SOCKADDR*)&clientAddress, clientAddrLen) == SOCKET_ERROR) {
-        #else
-            if (sendto(udpSocket, response, responseLen, 0, 
-                      reinterpret_cast<struct sockaddr*>(&clientAddress), clientAddrLen) == -1) {
-        #endif
+            uint16_t qname_offset = sizeof(DNSHeader);
+            uint16_t pointer = htons(0xC000 | qname_offset);
+            memcpy(answer_ptr, &pointer, 2);
+
+            R_DATA resource;
+            resource.type = htons(1);
+            resource._class = htons(1);
+            resource.ttl = htonl(60);
+            resource.data_len = htons(4);
+            memcpy(answer_ptr + 2, &resource, sizeof(R_DATA));
+
+            std::string ip = it->second;
+            struct in_addr addr;
+            inet_pton(AF_INET, ip.c_str(), &addr);
+            memcpy(answer_ptr + 2 + sizeof(R_DATA), &addr.s_addr, 4);
+
+            responseLen += 2 + sizeof(R_DATA) + 4;
+        }
+#ifdef _WIN32
+        if (sendto(udpSocket, (const char*)response, responseLen, 0,
+                  (SOCKADDR*)&clientAddress, clientAddrLen) == SOCKET_ERROR) {
+#else
+        if (sendto(udpSocket, response, responseLen, 0,
+                  reinterpret_cast<struct sockaddr*>(&clientAddress), clientAddrLen) == -1) {
+#endif
             perror("Failed to send response");
         } else {
-            std::cout << "Responded to " << domain << " with " << ip << std::endl;
+            if (it != dnsRecords.end()) {
+                std::cout << "Responded to " << domain << " with " << it->second << std::endl;
+            }
         }
     }
 
-    #ifdef _WIN32
-        closesocket(udpSocket);
-        WSACleanup();
-    #else
-        close(udpSocket);
-    #endif
+#ifdef _WIN32
+    closesocket(udpSocket);
+    WSACleanup();
+#else
+    close(udpSocket);
+#endif
 
     return 0;
 }
